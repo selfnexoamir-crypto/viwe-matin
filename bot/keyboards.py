@@ -13,7 +13,8 @@ def main_menu() -> ReplyKeyboardMarkup:
     b.row(KeyboardButton(text="👥 مدیریت اکانت‌ها"), KeyboardButton(text="📈 آمار پیشرفته"))
     b.row(KeyboardButton(text="🎬 روشن/خاموش ویو"),  KeyboardButton(text="🔄 چرخش دستی"))
     b.row(KeyboardButton(text="⚙️ تنظیمات"),          KeyboardButton(text="🎯 گروه هدف"))
-    b.row(KeyboardButton(text="🤖 استفاده از ممبرها"), KeyboardButton(text="❓ راهنما"))
+    b.row(KeyboardButton(text="🤖 استفاده از ممبرها"), KeyboardButton(text="🔢 دریافت کد ورود"))
+    b.row(KeyboardButton(text="❓ راهنما"))
     return b.as_markup(resize_keyboard=True)
 
 
@@ -198,6 +199,7 @@ def settings_menu() -> InlineKeyboardMarkup:
     b.button(text="🛡️ وضعیت نگهبان",         callback_data="set:guardian")
     b.button(text="💾 بکاپ",                  callback_data="set:backup")
     b.button(text="🔒 تنظیمات ضد لیمیت",     callback_data="set:viewguard")
+    b.button(text="🩺 بررسی سالم بودن اکانت‌ها", callback_data="set:health_check")
     b.button(text="🔙 برگشت",                 callback_data="menu:main")
     b.adjust(2)
     return b.as_markup()
@@ -309,7 +311,7 @@ def accounts_menu() -> InlineKeyboardMarkup:
     b.button(text="➕ افزودن جدید",        callback_data="acc:add")
     b.button(text="🔄 چرخش فوری",          callback_data="acc:rotate")
     b.button(text="🧹 حذف flood‌ها",       callback_data="acc:cleanup")
-    b.button(text="📥 بکاپ الان",          callback_data="acc:backup")
+    b.button(text="📥 بکاپ‌گیری سشن‌ها",   callback_data="acc:backup")
     b.button(text="✏️ تغییر مشخصات اکانت‌ها", callback_data="ep:menu")
     b.button(text="🔙 برگشت",             callback_data="menu:main")
     b.adjust(2)
@@ -319,11 +321,12 @@ def accounts_menu() -> InlineKeyboardMarkup:
 def edit_profiles_menu() -> InlineKeyboardMarkup:
     """منوی تغییر مشخصات اکانت‌ها"""
     b = InlineKeyboardBuilder()
-    b.button(text="📝 نام اکانت‌ها",        callback_data="ep:names")
-    b.button(text="📄 بیو اکانت‌ها",        callback_data="ep:bios")
-    b.button(text="🔑 یوزرنیم اکانت‌ها",   callback_data="ep:usernames")
-    b.button(text="🖼 عکس پروفایل اکانت‌ها", callback_data="ep:photos")
-    b.button(text="🔙 برگشت",              callback_data="menu:accounts")
+    b.button(text="📝 نام اکانت‌ها",          callback_data="ep:names")
+    b.button(text="📄 بیو اکانت‌ها",          callback_data="ep:bios")
+    b.button(text="🔑 یوزرنیم اکانت‌ها",     callback_data="ep:usernames")
+    b.button(text="🖼 عکس پروفایل اکانت‌ها",  callback_data="ep:photos")
+    b.button(text="🗑 حذف پروفایل اکانت‌ها",  callback_data="ep:clear_photos")
+    b.button(text="🔙 برگشت",                callback_data="menu:accounts")
     b.adjust(1)
     return b.as_markup()
 
@@ -345,9 +348,10 @@ def cancel_menu() -> InlineKeyboardMarkup:
 def add_method_menu() -> InlineKeyboardMarkup:
     """انتخاب روش افزودن اکانت: شماره، سشن متنی، یا فایل سشن"""
     b = InlineKeyboardBuilder()
-    b.button(text="📱 افزودن با شماره",          callback_data="add:method:phone")
+    b.button(text="📱 افزودن با شماره",           callback_data="add:method:phone")
     b.button(text="🔑 افزودن با String Session",  callback_data="add:method:session")
     b.button(text="📂 افزودن با فایل .session",   callback_data="add:method:session_file")
+    b.button(text="📦 افزودن با ZIP سشن‌ها",      callback_data="add:method:session_zip")
     b.button(text="❌ انصراف",                     callback_data="add:cancel")
     b.adjust(1)
     return b.as_markup()

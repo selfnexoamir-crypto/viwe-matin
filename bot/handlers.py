@@ -1,6 +1,7 @@
 """هندلرهای کامل ربات — aiogram 3"""
 import asyncio
 import logging
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,7 @@ log = logging.getLogger(__name__)
 from aiogram import types, Router, F, Bot
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
+from aiogram.exceptions import TelegramBadRequest
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import (
@@ -38,7 +40,7 @@ from bot.keyboards import (
     forward_relay_menu,
     forward_relay_settings_menu,
 )
-from bot.states import AddAccount, SetShiftTiming, SetGroup, SetGroup2, UseMembers, StartBotWizard, FixedChannel, EditProfiles
+from bot.states import AddAccount, SetShiftTiming, SetGroup, SetGroup2, UseMembers, StartBotWizard, FixedChannel, EditProfiles, GetLoginCode
 from core.tasks import spawn
 
 router = Router()
@@ -59,6 +61,33 @@ async def guard(msg: types.Message) -> bool:
         await msg.answer("⛔ دسترسی ندارید.")
         return False
     return True
+
+
+async def guard_cb(cb: types.CallbackQuery) -> bool:
+    """Guard for callback queries — checks cb.from_user (the actual user, not the bot)."""
+    if not is_admin(cb.from_user.id):
+        await cb.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return False
+    return True
+
+
+def _extract_group_ref_from_msg(msg: types.Message):
+    """رفرنس گروه رو از پیام استخراج می‌کنه: اول فوروارد، بعد متن (یوزرنیم/لینک عمومی/لینک خصوصی/آیدی عددی)."""
+    # ── پیام فوروارد شده از گروه/کانال (aiogram 3 / Bot API 7+) ──
+    origin = getattr(msg, "forward_origin", None)
+    if origin is not None:
+        chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        cid = getattr(chat, "id", None) if chat is not None else None
+        if cid:
+            return db.normalize_group_id(int(cid))
+
+    # ── سازگاری با فیلدهای قدیمی‌تر فوروارد ──
+    fwd_chat = getattr(msg, "forward_from_chat", None)
+    if fwd_chat is not None and getattr(fwd_chat, "id", None):
+        return db.normalize_group_id(int(fwd_chat.id))
+
+    raw = (msg.text or msg.caption or "").strip()
+    return db.parse_group_ref(raw)
 
 
 guard_admin = guard
@@ -221,6 +250,7 @@ async def show_view_toggle(msg: types.Message):
 
 @router.callback_query(F.data.startswith("view:"))
 async def cb_view_toggle(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     from core.listener import set_view_paused, is_view_paused
     action = cb.data.split(":")[1]
     if action == "pause":
@@ -299,14 +329,18 @@ async def show_group(msg: types.Message):
 
 @router.callback_query(F.data == "grp:set")
 async def cb_group_set(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     await cb.message.edit_text(
         "🎯 <b>تنظیم گروه هدف</b>\n\n"
-        "یوزرنیم یا لینک گروه رو بفرست (پیشنهادی):\n"
+        "یکی از روش‌های زیر رو بفرست:\n\n"
+        "🔹 یوزرنیم/لینک عمومی:\n"
         "<code>@mygroup</code>\n"
         "<code>https://t.me/mygroup</code>\n\n"
-        "یا آیدی عددی:\n"
+        "🔹 آیدی عددی:\n"
         "<code>-1001234567890</code>\n\n"
-        "💡 فقط گروه/کانال <b>عمومی</b> یوزرنیم داره. لینک دعوت خصوصی (t.me/+...) پشتیبانی نمیشه.",
+        "🔹 لینک دعوت خصوصی:\n"
+        "<code>https://t.me/+AbCdEfG</code>\n\n"
+        "🔹 یا یک پیام از گروه رو فوروارد کن",
         reply_markup=cancel_menu(),
         parse_mode="HTML",
     )
@@ -317,21 +351,24 @@ async def cb_group_set(cb: types.CallbackQuery, state: FSMContext):
 @router.message(StateFilter(SetGroup.waiting_id))
 async def set_group_id(msg: types.Message, state: FSMContext):
     if not await guard(msg): return
-    raw = (msg.text or "").strip()
-    ref = db.parse_group_ref(raw)
+    raw = (msg.text or msg.caption or "").strip()
+    ref = _extract_group_ref_from_msg(msg)
     if not ref:
-        if "joinchat" in raw or "t.me/+" in raw:
-            await msg.answer("❌ لینک دعوت خصوصی پشتیبانی نمیشه. یوزرنیم عمومی (<code>@mygroup</code>) یا آیدی عددی بفرست.",
-                             parse_mode="HTML")
-        else:
-            await msg.answer("❌ فرمت اشتباه. مثال: <code>@mygroup</code> یا <code>https://t.me/mygroup</code> یا <code>-1001234567890</code>",
-                             parse_mode="HTML")
+        await msg.answer(
+            "❌ فرمت اشتباه. یکی از این‌ها رو بفرست:\n"
+            "• یوزرنیم/لینک عمومی: <code>@mygroup</code> یا <code>https://t.me/mygroup</code>\n"
+            "• آیدی عددی: <code>-1001234567890</code>\n"
+            "• لینک دعوت خصوصی: <code>https://t.me/+AbCdEfG</code>\n"
+            "• یا یک پیام از گروه رو فوروارد کن",
+            parse_mode="HTML")
         return
 
     db.set_setting("target_group_id", ref)
     text = (f"✅ گروه هدف تنظیم شد!\n🆔 <code>{db.fmt_group(ref)}</code>\n")
     if isinstance(ref, int) and raw.lstrip("-").isdigit() and int(raw) != ref:
         text += f"🔧 منفی/پیشوند اصلاح شد: <code>{raw}</code> ← <code>{ref}</code>\n"
+    if isinstance(ref, str) and ref.startswith("invite:"):
+        text += "💡 این لینک دعوت خصوصیه — موقع «عضویت همه اکانت‌ها» اکانت‌ها از همین لینک عضو می‌شن.\n"
 
     # اعتبارسنجی فوری با یکی از اکانت‌های وصل
     try:
@@ -367,14 +404,20 @@ async def set_group_id(msg: types.Message, state: FSMContext):
 # ─────────────────────────────────────────────────────────
 @router.callback_query(F.data == "grp:set2")
 async def cb_group_set2(cb: types.CallbackQuery, state: FSMContext):
-    if not await guard(cb): return
+    if not await guard_cb(cb): return
     cur = _get_group2()
     cur_line = f"\n🆔 گروه دوم فعلی: <code>{db.fmt_group(cur)}</code>" if cur else ""
     await cb.message.edit_text(
         f"🎯 <b>تنظیم گروه دوم</b>{cur_line}\n\n"
-        "یوزرنیم یا لینک گروه دوم رو بفرست:\n"
+        "یکی از روش‌های زیر رو بفرست:\n\n"
+        "🔹 یوزرنیم/لینک عمومی:\n"
         "<code>@mygroup2</code>\n"
         "<code>https://t.me/mygroup2</code>\n\n"
+        "🔹 آیدی عددی:\n"
+        "<code>-1001234567890</code>\n\n"
+        "🔹 لینک دعوت خصوصی:\n"
+        "<code>https://t.me/+AbCdEfG</code>\n\n"
+        "🔹 یا یک پیام از گروه رو فوروارد کن\n\n"
         "⚠️ اکانت‌ها باید عضو این گروه هم باشن.",
         parse_mode="HTML",
     )
@@ -385,11 +428,15 @@ async def cb_group_set2(cb: types.CallbackQuery, state: FSMContext):
 @router.message(StateFilter(SetGroup2.waiting_id))
 async def set_group2_id(msg: types.Message, state: FSMContext):
     if not await guard(msg): return
-    raw = (msg.text or "").strip()
-    ref = db.parse_group_ref(raw)
+    raw = (msg.text or msg.caption or "").strip()
+    ref = _extract_group_ref_from_msg(msg)
     if not ref:
         await msg.answer(
-            "❌ فرمت اشتباه. مثال: <code>@mygroup</code> یا <code>-1001234567890</code>",
+            "❌ فرمت اشتباه. یکی از این‌ها رو بفرست:\n"
+            "• یوزرنیم/لینک عمومی: <code>@mygroup2</code> یا <code>https://t.me/mygroup2</code>\n"
+            "• آیدی عددی: <code>-1001234567890</code>\n"
+            "• لینک دعوت خصوصی: <code>https://t.me/+AbCdEfG</code>\n"
+            "• یا یک پیام از گروه رو فوروارد کن",
             parse_mode="HTML")
         return
 
@@ -400,6 +447,8 @@ async def set_group2_id(msg: types.Message, state: FSMContext):
 
     db.set_target_group2(ref)
     text = f"✅ گروه دوم تنظیم شد!\n🆔 <code>{db.fmt_group(ref)}</code>\n"
+    if isinstance(ref, str) and ref.startswith("invite:"):
+        text += "💡 این لینک دعوت خصوصیه — موقع عضویت، اکانت‌ها از همین لینک عضو می‌شن.\n"
 
     try:
         from core.pool import POOL
@@ -432,7 +481,7 @@ async def set_group2_id(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "grp:del2")
 async def cb_group_del2(cb: types.CallbackQuery):
-    if not await guard(cb): return
+    if not await guard_cb(cb): return
     db.set_target_group2(None)
     try:
         from core.listener import ensure_group_listener
@@ -446,6 +495,7 @@ async def cb_group_del2(cb: types.CallbackQuery):
 
 @router.callback_query(F.data.startswith("grp:"))
 async def cb_group(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     data     = cb.data.split(":")[1]
     group_id = _get_group_id()
 
@@ -511,6 +561,7 @@ async def _group_members_task(cb: types.CallbackQuery, group_id, mode: str):
     from core.engine import make_client
     from core.entity import resolve_group_entity
     from telethon.tl.functions.channels import JoinChannelRequest, GetParticipantRequest
+    is_invite = isinstance(group_id, str) and group_id.startswith("invite:")
     try:
         accounts = db.get_all_accounts()
         ok, reasons = 0, Counter()
@@ -520,7 +571,10 @@ async def _group_members_task(cb: types.CallbackQuery, group_id, mode: str):
                 c = make_client(db.get_session(a["phone"]), phone=a["phone"])
                 await asyncio.wait_for(c.connect(), timeout=15)
                 entity = await resolve_group_entity(c, group_id, timeout=15)
-                if mode == "join":
+                if is_invite:
+                    # resolve_group_entity برای لینک دعوت خودش عضویت رو انجام داده
+                    pass
+                elif mode == "join":
                     await c(JoinChannelRequest(entity))
                 else:
                     await c(GetParticipantRequest(channel=entity, participant="me"))
@@ -577,6 +631,7 @@ async def show_use_members(msg: types.Message):
 
 @router.callback_query(F.data.startswith("mem:"))
 async def cb_use_members(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     action = cb.data.split(":")[1]
 
     if action == "start_bot":
@@ -626,6 +681,19 @@ async def cb_use_members(cb: types.CallbackQuery, state: FSMContext):
         await cb.answer()
         await _show_fixed_channels_list(cb.message)
 
+    elif action == "forward_relay":
+        # ⚠️ این callback (mem:forward_relay) قبلاً اینجا هندل نمی‌شد و بی‌صدا
+        # قورت داده می‌شد — چون این هندلر startswith("mem:") هست و زودتر از
+        # هندلر اختصاصی cb_fwd_menu ثبت شده، دکمه هیچ واکنشی نشون نمی‌داد.
+        await cb.answer()
+        g1 = _get_group_id()
+        g2 = _get_group2()
+        await cb.message.answer(
+            _fwd_status_text(g1, g2),
+            reply_markup=forward_relay_menu(_fwd_running()),
+            parse_mode="HTML",
+        )
+
     elif action == "back":
         await cb.answer()
         total = len(db.get_all_accounts())
@@ -642,6 +710,154 @@ async def cb_use_members(cb: types.CallbackQuery, state: FSMContext):
         await cb.answer()
     except Exception:
         pass
+
+
+# ─────────────────────────────────────────────────────────
+# 🔢 دریافت کد ورود از اکانت (پیام 777000 تلگرام)
+# ─────────────────────────────────────────────────────────
+
+_LOGIN_CODE_TIMEOUT = 90  # ثانیه انتظار برای رسیدن کد
+
+
+_PERSIAN_DIGIT_WORDS = {
+    "0": "صفر", "1": "یک", "2": "دو", "3": "سه", "4": "چهار",
+    "5": "پنج", "6": "شش", "7": "هفت", "8": "هشت", "9": "نه",
+}
+
+
+def _digits_to_persian_words(digits: str) -> str:
+    """کد رو رقم‌به‌رقم به کلمه‌ی فارسی تبدیل می‌کنه. مثلاً '12524' -> 'یک دو پنج دو چهار'."""
+    return " ".join(_PERSIAN_DIGIT_WORDS.get(d, d) for d in digits)
+
+
+async def _safe_edit(status_msg: types.Message, fallback_target: types.Message, text: str, **kwargs):
+    """ادیت امن: اگه edit_text به هر دلیلی (مثل 'message can't be edited') شکست بخوره،
+    به‌جاش یه پیام جدید می‌فرسته تا کاربر هیچ‌وقت خطای خام نبینه."""
+    try:
+        await status_msg.edit_text(text, **kwargs)
+    except TelegramBadRequest:
+        try:
+            await fallback_target.answer(text, **kwargs)
+        except Exception:
+            pass
+    except Exception:
+        try:
+            await fallback_target.answer(text, **kwargs)
+        except Exception:
+            pass
+
+
+@router.message(F.text.startswith("🔢 دریافت کد ورود"))
+async def show_get_login_code(msg: types.Message, state: FSMContext):
+    if not await guard(msg): return
+    await state.set_state(GetLoginCode.waiting_phone)
+    await msg.answer(
+        "🔢 <b>دریافت کد ورود</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "شماره اکانتی که می‌خوای کد ورودش رو بگیری رو بفرست:\n"
+        "<code>+989123456789</code>",
+        reply_markup=cancel_menu(),
+        parse_mode="HTML",
+    )
+
+
+@router.message(StateFilter(GetLoginCode.waiting_phone))
+async def get_login_code(msg: types.Message, state: FSMContext):
+    if not await guard(msg): return
+
+    phone = _normalize_phone(msg.text or "")
+    if not phone:
+        await msg.answer("❌ فرمت شماره اشتباهه. دوباره بفرست یا انصراف بزن.")
+        return
+
+    acc = db.get_account(phone)
+    if not acc:
+        await msg.answer(
+            f"❌ اکانتی با شماره <code>{phone}</code> پیدا نشد.",
+            parse_mode="HTML",
+        )
+        return
+
+    await state.clear()
+    status_msg = await msg.answer(
+        f"⏳ در حال اتصال به <code>{phone}</code> و گوش دادن برای کد ورود...\n"
+        f"(حداکثر {_LOGIN_CODE_TIMEOUT} ثانیه)",
+        parse_mode="HTML",
+    )
+
+    from telethon import events
+    from core.engine import make_client
+
+    client = None
+    handler_added = False
+    code_event = asyncio.Event()
+    result = {"text": None}
+
+    async def _on_code(event):
+        result["text"] = event.raw_text or ""
+        code_event.set()
+
+    try:
+        client = make_client(db.get_session(phone), phone=phone)
+        await client.connect()
+
+        if not await client.is_user_authorized():
+            await _safe_edit(
+                status_msg, msg,
+                "❌ <b>سشن این اکانت منقضی یا نامعتبره.</b>",
+                parse_mode="HTML",
+            )
+            return
+
+        # گوش دادن فقط به پیام‌های سرویس رسمی تلگرام (777000)
+        client.add_event_handler(_on_code, events.NewMessage(from_users=777000))
+        handler_added = True
+
+        try:
+            await asyncio.wait_for(code_event.wait(), timeout=_LOGIN_CODE_TIMEOUT)
+        except asyncio.TimeoutError:
+            await _safe_edit(
+                status_msg, msg,
+                f"⌛ <b>کدی برای <code>{phone}</code> دریافت نشد.</b>\n"
+                f"ظرف {_LOGIN_CODE_TIMEOUT} ثانیه پیامی از تلگرام نیومد.",
+                parse_mode="HTML",
+            )
+            return
+
+        text = result["text"] or ""
+        m = re.search(r"\d[\d\s\-]{2,8}\d", text)
+        code_only = re.sub(r"\D", "", m.group(0)) if m else None
+
+        reply = (
+            f"🔢 <b>کد ورود دریافت شد</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📱 اکانت: <code>{phone}</code>\n"
+        )
+        if code_only:
+            reply += f"🔑 کد: <code>{code_only}</code>\n"
+            reply += f"🗣 به حروف: <b>{_digits_to_persian_words(code_only)}</b>\n\n"
+        reply += f"📨 متن پیام:\n<code>{text}</code>"
+
+        await _safe_edit(status_msg, msg, reply, parse_mode="HTML")
+
+    except Exception as e:
+        log.exception(f"get_login_code: {e}")
+        await _safe_edit(
+            status_msg, msg,
+            f"❌ <b>خطا</b>:\n<code>{str(e)[:200]}</code>",
+            parse_mode="HTML",
+        )
+    finally:
+        if client:
+            if handler_added:
+                try:
+                    client.remove_event_handler(_on_code)
+                except Exception:
+                    pass
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
 
 
 # ─────────────────────────────────────────────────────────
@@ -721,9 +937,13 @@ async def _probe_with_any_account(task_coro_factory, accounts: list, timeout: in
             result = await asyncio.wait_for(task_coro_factory(c), timeout=timeout)
             return result
         except dead_errors as e:
-            # session مرده — اکانت بعدی
+            # session مرده — اکانت رو از دیتابیس پاک کن، نه فقط skip
             last_err = e
             db.debug_log("probe", a["phone"], "DEAD", str(e)[:80])
+            try:
+                db.purge_account(a["phone"], reason=f"probe dead: {type(e).__name__}")
+            except Exception as _pe:
+                db.debug_log("probe", a["phone"], "PURGE_FAIL", str(_pe)[:80])
             continue
         except Exception as e:
             last_err = e
@@ -1195,6 +1415,7 @@ class _FJState(_SG):
 
 @router.callback_query(F.data == "fj:back")
 async def cb_fj_back(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     await cb.answer()
     enabled = db.get_setting("fj_enabled", "0") == "1"
     leave_days = int(db.get_setting("fj_leave_days", "1"))
@@ -1218,6 +1439,7 @@ async def cb_fj_back(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fj:toggle")
 async def cb_fj_toggle(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     current = db.get_setting("fj_enabled", "0") == "1"
     new_val = "0" if current else "1"
     db.set_setting("fj_enabled", new_val)
@@ -1244,6 +1466,7 @@ async def cb_fj_toggle(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fj:settings")
 async def cb_fj_settings(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     await cb.answer()
     enabled          = db.get_setting("fj_enabled", "0") == "1"
     leave_days       = int(db.get_setting("fj_leave_days", "1"))
@@ -1274,6 +1497,7 @@ async def cb_fj_settings(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fj:set_join_interval")
 async def cb_fj_set_join_interval(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     await cb.answer()
     cur = int(db.get_setting("fj_join_interval_min", "10"))
     await cb.message.answer(
@@ -1303,6 +1527,7 @@ async def fj_set_join_interval(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "fj:set_batch_size")
 async def cb_fj_set_batch_size(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     await cb.answer()
     cur = int(db.get_setting("fj_batch_size", "5"))
     await cb.message.answer(
@@ -1332,6 +1557,7 @@ async def fj_set_batch_size(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "fj:set_leave_days")
 async def cb_fj_set_leave_days(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     await cb.answer()
     cur = int(db.get_setting("fj_leave_days", "1"))
     await cb.message.answer(
@@ -1364,6 +1590,7 @@ async def fj_set_leave_days(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "fj:set_acc_count")
 async def cb_fj_set_acc_count(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     await cb.answer()
     cur   = int(db.get_setting("fj_acc_count", "0"))
     total = len(db.get_all_accounts())
@@ -1398,6 +1625,7 @@ async def fj_set_acc_count(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "fj:leave_all")
 async def cb_fj_leave_all(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     await cb.answer("⏳ شروع ترک همه گروه‌ها و کانال‌ها...")
     await cb.message.answer(
         "⏳ <b>در حال ترک همه گروه‌ها و کانال‌ها...</b>\n"
@@ -1409,6 +1637,7 @@ async def cb_fj_leave_all(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fj:run")
 async def cb_fj_run(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     await cb.answer("⏳ شروع جوین اجباری...")
     group_id = _get_group_id()
     if not group_id:
@@ -1976,6 +2205,7 @@ async def show_settings(msg: types.Message):
 
 @router.callback_query(F.data.startswith("set:"))
 async def cb_settings(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     data = cb.data.split(":")[1]
 
     if data == "smart_scheduler":
@@ -2089,8 +2319,142 @@ async def cb_settings(cb: types.CallbackQuery, state: FSMContext):
             parse_mode="HTML",
         )
 
+    elif data == "health_check":
+        accounts = db.get_all_accounts()
+        total = len(accounts)
+        if total == 0:
+            await cb.answer("❌ هیچ اکانتی در دیتابیس نیست", show_alert=True)
+            return
+        await cb.answer()
+        await cb.message.edit_text(
+            f"🩺 <b>بررسی سالم بودن اکانت‌ها</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"⏳ در حال بررسی <b>{total}</b> اکانت...\n"
+            f"این عملیات ممکنه چند دقیقه طول بکشه.",
+            parse_mode="HTML",
+        )
+        asyncio.create_task(_run_account_health_check(cb.message, accounts))
+        return
+
     try:
         await cb.answer()
+    except Exception:
+        pass
+
+
+# ─────────────────────────────────────────────────────────
+# Health Check: تست تک‌به‌تک اکانت‌ها و حذف خراب‌ها
+# ─────────────────────────────────────────────────────────
+async def _run_account_health_check(msg: types.Message, accounts: list):
+    """
+    هر اکانت رو تست می‌کنه:
+      - connect + get_me → اگه موفق شد → سالم
+      - AuthKeyError / SessionRevokedError / UserDeactivatedBanError → مرده → purge کامل
+      - بقیه خطاها (Timeout, FloodWait, ...) → skip، دست نمیزنه
+
+    پیام رو هر ۵ اکانت آپدیت می‌کنه تا کاربر وضعیت رو ببینه.
+    """
+    from core.engine import make_client
+    from telethon.errors import (
+        AuthKeyError, SessionRevokedError,
+        UserDeactivatedBanError, AuthKeyUnregisteredError,
+        AuthKeyDuplicatedError,
+    )
+
+    DEAD_ERRORS = (
+        AuthKeyError,
+        SessionRevokedError,
+        UserDeactivatedBanError,
+        AuthKeyUnregisteredError,
+        AuthKeyDuplicatedError,
+    )
+
+    total      = len(accounts)
+    healthy    = 0
+    dead       = []
+    skipped    = 0
+    UPDATE_EVERY = 5
+
+    async def _test_one(account: dict) -> str:
+        """'ok' | 'dead' | 'skip'"""
+        phone = account["phone"]
+        session_str = db.get_session(phone)
+        if not session_str:
+            return "dead"
+        c = None
+        try:
+            c = make_client(session_str, phone=phone, shared=False)
+            await asyncio.wait_for(c.connect(), timeout=15)
+            if not await asyncio.wait_for(c.is_user_authorized(), timeout=10):
+                return "dead"
+            await asyncio.wait_for(c.get_me(), timeout=10)
+            return "ok"
+        except DEAD_ERRORS:
+            return "dead"
+        except Exception:
+            return "skip"
+        finally:
+            if c:
+                try:
+                    await asyncio.wait_for(c.disconnect(), timeout=5)
+                except Exception:
+                    pass
+
+    for idx, acc in enumerate(accounts, 1):
+        phone  = acc["phone"]
+        result = await _test_one(acc)
+
+        if result == "ok":
+            healthy += 1
+        elif result == "dead":
+            dead.append(phone)
+            db.purge_account(phone, reason="health_check: session dead")
+            db.debug_log("health_check", phone, "PURGED", "dead session — removed")
+        else:
+            skipped += 1
+
+        # آپدیت پیشرفت هر UPDATE_EVERY اکانت یا آخرین اکانت
+        if idx % UPDATE_EVERY == 0 or idx == total:
+            dead_so_far = len(dead)
+            try:
+                await msg.edit_text(
+                    f"🩺 <b>بررسی سالم بودن اکانت‌ها</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                    f"📊 پیشرفت: <b>{idx}/{total}</b>\n"
+                    f"✅ سالم: <b>{healthy}</b>\n"
+                    f"❌ حذف شد: <b>{dead_so_far}</b>\n"
+                    f"⚠️ نامشخص (skip): <b>{skipped}</b>\n\n"
+                    + ("⏳ در حال بررسی..." if idx < total else ""),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+    # ── گزارش نهایی ──
+    dead_count = len(dead)
+    dead_list_text = ""
+    if dead_count:
+        shown = dead[:20]
+        dead_list_text = "\n\n🗑 <b>حذف‌شده‌ها:</b>\n" + "\n".join(f"  • <code>{p}</code>" for p in shown)
+        if dead_count > 20:
+            dead_list_text += f"\n  و {dead_count - 20} مورد دیگه..."
+
+    from bot.keyboards import settings_menu as _settings_menu
+    b = InlineKeyboardBuilder()
+    b.button(text="🔙 برگشت به تنظیمات", callback_data="menu:settings")
+
+    try:
+        await msg.edit_text(
+            f"🩺 <b>بررسی کامل شد</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📋 کل اکانت‌ها: <b>{total}</b>\n"
+            f"✅ سالم: <b>{healthy}</b>\n"
+            f"❌ حذف شد: <b>{dead_count}</b>\n"
+            f"⚠️ نامشخص (شبکه/flood): <b>{skipped}</b>"
+            + dead_list_text,
+            reply_markup=b.as_markup(),
+            parse_mode="HTML",
+        )
     except Exception:
         pass
 
@@ -2125,6 +2489,7 @@ def _build_num_shifts_text(pool) -> str:
 
 @router.callback_query(F.data.startswith("ns:set:"))
 async def cb_ns_set(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     """تغییر تعداد شیفت‌ها و توزیع خودکار اکانت‌ها"""
     if not is_admin(cb.from_user.id):
         await cb.answer("⛔ دسترسی ندارید.", show_alert=True)
@@ -2137,7 +2502,15 @@ async def cb_ns_set(cb: types.CallbackQuery):
         return
 
     old = POOL.num_shifts
-    await asyncio.to_thread(POOL.set_num_shifts, n)
+    try:
+        await asyncio.to_thread(POOL.set_num_shifts, n)
+    except Exception as e:
+        log.exception(f"cb_ns_set set_num_shifts: {e}")
+        await cb.answer(
+            f"⚠️ خطا در ارتباط با دیتابیس، دوباره امتحان کن:\n{str(e)[:150]}",
+            show_alert=True,
+        )
+        return
 
     # توزیع مجدد round-robin اکانت‌ها روی شیفت‌های جدید
     phones = list(POOL.all_phones)
@@ -2157,7 +2530,18 @@ async def cb_ns_set(cb: types.CallbackQuery):
         for idx, phone in enumerate(phones):
             bucket = (idx % n) + 1
             db.update_account_shift(phone, str(bucket))
-    await asyncio.to_thread(_save_shifts)
+    try:
+        await asyncio.to_thread(_save_shifts)
+    except Exception as e:
+        log.exception(f"cb_ns_set save_shifts: {e}")
+        try:
+            await cb.message.answer(
+                f"⚠️ توزیع توی دیتابیس کامل ذخیره نشد (اتصال قطع شد): <code>{str(e)[:150]}</code>\n"
+                f"دوباره روی «🔄 توزیع مجدد» بزن.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
     try:
         await cb.message.edit_text(
             _build_num_shifts_text(POOL),
@@ -2170,6 +2554,7 @@ async def cb_ns_set(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "ns:redistribute")
 async def cb_ns_redistribute(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     """توزیع مجدد اکانت‌ها روی شیفت‌های فعلی (بدون تغییر تعداد)"""
     if not is_admin(cb.from_user.id):
         await cb.answer("⛔ دسترسی ندارید.", show_alert=True)
@@ -2194,7 +2579,18 @@ async def cb_ns_redistribute(cb: types.CallbackQuery):
         f"✅ {len(phones)} اکانت روی {n} شیفت توزیع شد",
         show_alert=True,
     )
-    await asyncio.to_thread(_save_shifts)
+    try:
+        await asyncio.to_thread(_save_shifts)
+    except Exception as e:
+        log.exception(f"cb_ns_redistribute save_shifts: {e}")
+        try:
+            await cb.message.answer(
+                f"⚠️ توزیع توی دیتابیس کامل ذخیره نشد (اتصال قطع شد): <code>{str(e)[:150]}</code>\n"
+                f"دوباره روی «🔄 توزیع مجدد» بزن.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
     try:
         await cb.message.edit_text(
             _build_num_shifts_text(POOL),
@@ -2208,6 +2604,7 @@ async def cb_ns_redistribute(cb: types.CallbackQuery):
 # تنظیم بازه شیفت — پیش‌فرض
 @router.callback_query(F.data.startswith("stm:preset:"))
 async def cb_shift_timing_preset(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     _, _, mn_str, mx_str = cb.data.split(":")
     mn = int(mn_str) * 60
     mx = int(mx_str) * 60
@@ -2228,6 +2625,7 @@ async def cb_shift_timing_preset(cb: types.CallbackQuery):
 # تنظیم بازه شیفت — دستی
 @router.callback_query(F.data == "stm:custom")
 async def cb_shift_timing_custom(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     await cb.message.edit_text(
         "⏱️ <b>بازه دلخواه</b>\n\n"
         "دو عدد بفرست (دقیقه):\n"
@@ -2269,6 +2667,7 @@ async def set_shift_timing(msg: types.Message, state: FSMContext):
 # انتخاب شیفت فعال
 @router.callback_query(F.data.startswith("shift:select:"))
 async def cb_shift_select(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     shift = int(cb.data.split(":")[2])
     from core.pool import POOL
     old = POOL.active_shift
@@ -2318,7 +2717,7 @@ async def cb_shift_select(cb: types.CallbackQuery):
 # ─────────────────────────────────────────────────────────
 @router.callback_query(F.data.startswith("sched:"))
 async def cb_smart_sched(cb: types.CallbackQuery):
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     action = cb.data.split(":")[1]
     from core.smart_scheduler import get_smart_scheduler, get_mode, set_mode, _SMART_STATE
 
@@ -2423,6 +2822,7 @@ async def manual_rotate(msg: types.Message):
 # ─────────────────────────────────────────────────────────
 @router.callback_query(F.data == "menu:main")
 async def cb_main_menu(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     await state.clear()
     try:
         await cb.message.edit_text("👇 از منوی زیر انتخاب کنید:")
@@ -2436,6 +2836,7 @@ async def cb_main_menu(cb: types.CallbackQuery, state: FSMContext):
 # ─────────────────────────────────────────────────────────
 @router.callback_query(F.data.startswith("status:"))
 async def cb_status(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     data   = cb.data.split(":")[1]
     counts = db.count_by_status()
     if data == "refresh":
@@ -2450,8 +2851,85 @@ async def cb_status(cb: types.CallbackQuery):
 # ─────────────────────────────────────────────────────────
 # Callback: مدیریت اکانت
 # ─────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────
+# بکاپ‌گیری سشن‌ها — هر ادمین فقط سشن اکانت‌های خودش رو می‌گیره
+# ─────────────────────────────────────────────────────────
+async def _send_session_backup(cb: types.CallbackQuery):
+    """
+    فایل JSON شامل {phone, session} برای اکانت‌هایی می‌سازه که همین ادمین
+    (cb.from_user.id) اضافه کرده، و برای خودش می‌فرسته.
+    هم‌زمان خلاصه‌ی سهم هر ادمین رو نشون می‌ده (بدون افشای سشن بقیه).
+    """
+    import json, tempfile, os
+    from datetime import datetime
+
+    admin_id = cb.from_user.id
+    my_accounts = db.get_accounts_by_admin(admin_id)
+    counts = db.get_admin_account_counts()
+
+    # ── خلاصه سهم هر ادمین (فقط تعداد، نه سشن) ──
+    lines = []
+    for aid in Config.ADMIN_IDS:
+        n = counts.get(aid, 0)
+        tag = " (خودت)" if aid == admin_id else ""
+        lines.append(f"  👤 <code>{aid}</code>{tag}: <b>{n}</b> اکانت")
+    unassigned = counts.get("unassigned", 0)
+    if unassigned:
+        lines.append(f"  ⚠️ بدون صاحب مشخص (قدیمی): <b>{unassigned}</b>")
+    summary = "\n".join(lines)
+
+    if not my_accounts:
+        await cb.message.answer(
+            f"📥 <b>بکاپ سشن‌ها</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"❌ هیچ اکانتی به اسم تو ثبت نشده.\n\n"
+            f"📊 <b>سهم ادمین‌ها:</b>\n{summary}",
+            parse_mode="HTML",
+        )
+        return
+
+    # ── ساخت فایل JSON (phone + session خام، فقط اکانت‌های خودش) ──
+    export = []
+    for acc in my_accounts:
+        try:
+            session_str = db.decrypt(acc["session_encrypted"])
+        except Exception:
+            continue
+        export.append({
+            "phone":   acc["phone"],
+            "session": session_str,
+            "shift":   acc.get("shift"),
+        })
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    fname = f"sessions_backup_{admin_id}_{ts}.json"
+    tmp_path = os.path.join(tempfile.gettempdir(), fname)
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(export, f, ensure_ascii=False, indent=2)
+
+    try:
+        doc = types.FSInputFile(tmp_path, filename=fname)
+        await cb.message.answer_document(
+            doc,
+            caption=(
+                f"📥 <b>بکاپ سشن‌های تو</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                f"✅ تعداد: <b>{len(export)}</b> اکانت\n\n"
+                f"📊 <b>سهم ادمین‌ها:</b>\n{summary}\n\n"
+                f"⚠️ این فایل خام و بدون رمزه — جایی که امن نیست نفرستش."
+            ),
+            parse_mode="HTML",
+        )
+    finally:
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+
+
 @router.callback_query(F.data.startswith("acc:"))
 async def cb_accounts(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     d = cb.data.split(":", 2)
     action = d[1]
 
@@ -2493,12 +2971,8 @@ async def cb_accounts(cb: types.CallbackQuery, state: FSMContext):
         await cb.answer(f"✅ {n} اکانت آزاد شد", show_alert=True)
 
     elif action == "backup":
-        try:
-            from core.backup import create_backup
-            f = create_backup()
-            await cb.answer(f"✅ بکاپ ساخته شد ({f.stat().st_size//1024}KB)", show_alert=True)
-        except Exception as e:
-            await cb.answer(f"❌ خطا: {e}", show_alert=True)
+        await cb.answer()
+        await _send_session_backup(cb)
 
     elif action == "info":
         acc_id = int(d[2])
@@ -2535,6 +3009,7 @@ async def cb_accounts(cb: types.CallbackQuery, state: FSMContext):
 # ─────────────────────────────────────────────────────────
 @router.callback_query(F.data.startswith("stats:"))
 async def cb_stats(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     data = cb.data.split(":")[1]
 
     if data == "general":
@@ -2629,6 +3104,7 @@ async def cb_stats(cb: types.CallbackQuery):
 # ─────────────────────────────────────────────────────────
 @router.callback_query(F.data.startswith("cfm:"))
 async def cb_confirm(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     d      = cb.data.split(":")
     action = d[2] if len(d) > 2 else ""
     yes    = d[1] == "yes"
@@ -2641,6 +3117,7 @@ async def cb_confirm(cb: types.CallbackQuery):
 # ─────────────────────────────────────────────────────────
 @router.callback_query(F.data.startswith("add:method:"))
 async def cb_add_method(cb: types.CallbackQuery, state: FSMContext):
+    if not await guard_cb(cb): return
     if not is_admin(cb.from_user.id):
         await cb.answer("⛔ دسترسی ندارید.", show_alert=True)
         return
@@ -2666,7 +3143,7 @@ async def cb_add_method(cb: types.CallbackQuery, state: FSMContext):
             "🔑 <b>افزودن با String Session</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n\n"
             "String Session اکانتت رو بفرست.\n\n"
-            "⚠️ سشن باید با <code>API_ID</code> و <code>API_HASH</code> همین بات ساخته شده باشه.",
+            "✅ سشن با هر <code>API_ID</code> و <code>API_HASH</code> که ساخته شده باشه قابل افزودنه.",
             reply_markup=cancel_menu(),
             parse_mode="HTML",
         )
@@ -2678,7 +3155,22 @@ async def cb_add_method(cb: types.CallbackQuery, state: FSMContext):
             "📂 <b>افزودن با فایل .session</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n\n"
             "فایل <code>.session</code> تلتون رو اینجا بفرست.\n\n"
-            "⚠️ فایل باید با <code>API_ID</code> و <code>API_HASH</code> همین بات ساخته شده باشه.",
+            "✅ فایل با هر <code>API_ID</code> و <code>API_HASH</code> که ساخته شده باشه قابل افزودنه.",
+            reply_markup=cancel_menu(),
+            parse_mode="HTML",
+        )
+        await cb.answer()
+
+    elif method == "session_zip":
+        await state.set_state(AddAccount.waiting_session_zip)
+        await cb.message.edit_text(
+            "📦 <b>افزودن دسته‌جمعی با فایل ZIP</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "یک فایل <code>.zip</code> حاوی فایل‌های <code>.session</code> بفرست.\n\n"
+            "• همه فایل‌های <code>.session</code> داخل ZIP خودکار پردازش میشن\n"
+            "• اکانت‌های تکراری رد میشن\n"
+            "• اکانت‌های منقضی رد میشن\n"
+            "✅ سشن‌ها با هر <code>API_ID</code> قابل افزودن هستن.",
             reply_markup=cancel_menu(),
             parse_mode="HTML",
         )
@@ -2701,7 +3193,19 @@ async def add_session(msg: types.Message, state: FSMContext):
     try:
         from telethon import TelegramClient
         from telethon.sessions import StringSession
-        c = TelegramClient(StringSession(raw_session), Config.API_ID, Config.API_HASH)
+        from core.engine import fix_session_padding
+        try:
+            fixed_session = fix_session_padding(raw_session)
+            StringSession(fixed_session)  # اعتبارسنجی زودهنگام فرمت
+        except Exception as pad_err:
+            await msg.answer(
+                f"❌ <b>فرمت String Session اشتباهه</b>:\n<code>{str(pad_err)[:150]}</code>\n\n"
+                f"مطمئن شو کل سشن رو کامل کپی کردی (بدون کم و زیاد).",
+                parse_mode="HTML",
+            )
+            await state.clear()
+            return
+        c = TelegramClient(StringSession(fixed_session), Config.API_ID, Config.API_HASH)
         await asyncio.wait_for(c.connect(), timeout=20)
 
         if not await c.is_user_authorized():
@@ -2738,7 +3242,7 @@ async def add_session(msg: types.Message, state: FSMContext):
         ss = c.session.save()
         await c.disconnect()
 
-        acc_id = db.add_account(phone_key, ss)
+        acc_id = db.add_account(phone_key, ss, added_by=msg.from_user.id)
 
         pool_ok = False
         try:
@@ -2869,7 +3373,7 @@ async def add_session_file(msg: types.Message, state: FSMContext, bot: Bot):
         ss = c.session.save()
         await c.disconnect()
 
-        acc_id = db.add_account(phone_key, ss)
+        acc_id = db.add_account(phone_key, ss, added_by=msg.from_user.id)
 
         pool_ok = False
         try:
@@ -2920,21 +3424,213 @@ async def add_session_file(msg: types.Message, state: FSMContext, bot: Bot):
                 except Exception: pass
 
 
+# ─────────────────────────────────────────────────────────
+# افزودن دسته‌جمعی با ZIP سشن‌ها
+# ─────────────────────────────────────────────────────────
+
+def _sqlite_session_to_string(session_path: str) -> str:
+    """فایل .session تلتون (SQLite) رو به StringSession تبدیل می‌کنه.
+
+    فرمت StringSession تلتون: کاراکتر نسخه "1" (متنی، خارج از base64) +
+    base64(dc_id[1] + ip[4 یا 16] + port[2] + auth_key[256]).
+    نسخه داخل داده‌ی باینری pack نمی‌شه — این باگ قبلی باعث خطای
+    "Not a valid string" در StringSession.decode می‌شد.
+    """
+    import sqlite3, struct, ipaddress, base64
+    conn = sqlite3.connect(session_path)
+    cur = conn.cursor()
+    cur.execute("SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1")
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        raise ValueError("جدول sessions خالی است")
+    dc_id, server_address, port, auth_key = row
+    if len(auth_key) != 256:
+        raise ValueError(f"auth_key نامعتبر: {len(auth_key)} بایت")
+    try:
+        ip_bytes = ipaddress.ip_address(server_address).packed
+    except Exception:
+        raise ValueError(f"آدرس IP نامعتبر: {server_address}")
+
+    ip_len = len(ip_bytes)
+    struct_fmt = f">B{ip_len}sH256s"
+    data = struct.pack(struct_fmt, dc_id, ip_bytes, port, auth_key)
+    return "1" + base64.urlsafe_b64encode(data).decode("ascii")
+
+
+@router.message(StateFilter(AddAccount.waiting_session_zip))
+async def add_session_zip(msg: types.Message, state: FSMContext, bot: Bot):
+    if not await guard_admin(msg): return
+
+    if not msg.document:
+        await msg.answer("❌ لطفاً یک فایل <code>.zip</code> بفرست.", parse_mode="HTML")
+        return
+
+    file_name = msg.document.file_name or ""
+    if not file_name.lower().endswith(".zip"):
+        await msg.answer("❌ فایل باید پسوند <code>.zip</code> داشته باشه.", parse_mode="HTML")
+        return
+
+    status_msg = await msg.answer("⏳ در حال دریافت و پردازش ZIP...", parse_mode="HTML")
+
+    import tempfile, os, zipfile
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    tmp_dir  = None
+    zip_path = None
+    try:
+        # دانلود ZIP
+        tmp_dir  = tempfile.mkdtemp()
+        zip_path = os.path.join(tmp_dir, "sessions.zip")
+        file_info = await bot.get_file(msg.document.file_id)
+        await bot.download_file(file_info.file_path, destination=zip_path)
+
+        # استخراج فایل‌های .session
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            session_names = [n for n in zf.namelist() if n.lower().endswith(".session")]
+            if not session_names:
+                await status_msg.edit_text("❌ هیچ فایل <code>.session</code> داخل ZIP پیدا نشد.", parse_mode="HTML")
+                await state.clear()
+                return
+            zf.extractall(tmp_dir)
+
+        total    = len(session_names)
+        added    = 0
+        skipped  = 0
+        expired  = 0
+        errors   = []
+
+        await status_msg.edit_text(
+            f"📦 <b>{total} فایل سشن پیدا شد</b>\n⏳ در حال بررسی...",
+            parse_mode="HTML",
+        )
+
+        for name in session_names:
+            session_file = os.path.join(tmp_dir, name)
+            phone_label  = os.path.splitext(os.path.basename(name))[0]
+            c = None
+            try:
+                # تبدیل SQLite session به StringSession
+                try:
+                    ss_str = _sqlite_session_to_string(session_file)
+                except Exception as conv_err:
+                    errors.append(f"<code>{phone_label}</code>: تبدیل ناموفق — {str(conv_err)[:60]}")
+                    skipped += 1
+                    continue
+
+                # اتصال و بررسی
+                c = TelegramClient(StringSession(ss_str), Config.API_ID, Config.API_HASH,
+                                   connection_retries=2, retry_delay=1, timeout=20)
+                await asyncio.wait_for(c.connect(), timeout=20)
+
+                if not await c.is_user_authorized():
+                    expired += 1
+                    errors.append(f"<code>{phone_label}</code>: منقضی یا لاگ‌اوت شده")
+                    await c.disconnect()
+                    continue
+
+                me    = await c.get_me()
+                phone = getattr(me, "phone", None)
+                if phone and not phone.startswith("+"):
+                    phone = "+" + phone
+                phone_key = phone or f"id:{me.id}"
+
+                # چک تکراری
+                try:
+                    exists = db.get_account(phone_key)
+                except Exception:
+                    exists = None
+
+                if exists:
+                    skipped += 1
+                    errors.append(f"<code>{phone_key}</code>: قبلاً ثبت شده")
+                    await c.disconnect()
+                    continue
+
+                await _join_group(c)
+                saved_ss = c.session.save()
+                await c.disconnect()
+
+                acc_id = db.add_account(phone_key, saved_ss, added_by=msg.from_user.id)
+                try:
+                    from core.pool import POOL
+                    t = spawn(POOL.add_account_live(phone_key))
+                    POOL._bg.add(t)
+                    t.add_done_callback(POOL._bg.discard)
+                except Exception as _pe:
+                    db.debug_log("handlers", "pool_add_zip", "WARN", f"{type(_pe).__name__}: {_pe}")
+
+                added += 1
+
+            except asyncio.TimeoutError:
+                expired += 1
+                errors.append(f"<code>{phone_label}</code>: Timeout — سرور پاسخ نداد")
+                if c:
+                    try: await c.disconnect()
+                    except Exception: pass
+            except Exception as e:
+                skipped += 1
+                errors.append(f"<code>{phone_label}</code>: {str(e)[:80]}")
+                if c:
+                    try: await c.disconnect()
+                    except Exception: pass
+
+        # گزارش نهایی
+        report = (
+            f"📦 <b>پردازش ZIP تموم شد</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📊 کل فایل‌ها: <b>{total}</b>\n"
+            f"✅ اضافه شد: <b>{added}</b>\n"
+            f"🔴 منقضی/Timeout: <b>{expired}</b>\n"
+            f"⚠️ رد شد: <b>{skipped}</b>\n"
+        )
+        if errors:
+            detail = "\n".join(errors[:10])
+            if len(errors) > 10:
+                detail += f"\n<i>و {len(errors)-10} مورد دیگر...</i>"
+            report += f"\n<b>جزئیات:</b>\n{detail}"
+
+        await status_msg.edit_text(report, parse_mode="HTML")
+        await msg.answer("👇 منوی اصلی:", reply_markup=main_menu())
+        await state.clear()
+
+    except zipfile.BadZipFile:
+        await status_msg.edit_text("❌ فایل ZIP خراب یا ناقص است.", parse_mode="HTML")
+        await state.clear()
+    except Exception as e:
+        log.exception(f"add_session_zip: {e}")
+        await status_msg.edit_text(
+            f"❌ <b>خطا در پردازش ZIP</b>:\n<code>{str(e)[:200]}</code>",
+            parse_mode="HTML",
+        )
+        await state.clear()
+    finally:
+        # پاکسازی پوشه موقت
+        if tmp_dir and os.path.isdir(tmp_dir):
+            import shutil
+            try: shutil.rmtree(tmp_dir)
+            except Exception: pass
+
+
 # FSM: افزودن اکانت
 # ─────────────────────────────────────────────────────────
 async def _join_group(client):
-    group_id = _get_group_id()
-    if not group_id:
-        return
-    try:
-        from core.entity import resolve_group_entity
-        entity = await resolve_group_entity(client, group_id, timeout=15)
-        from telethon.tl.functions.channels import JoinChannelRequest
-        await client(JoinChannelRequest(entity))
-    except Exception as e:
-        err = str(e).lower()
-        if "already" not in err and "participant" not in err:
-            db.debug_log("handlers", "join_group", "WARN", f"{type(e).__name__}: {str(e)[:100]}")
+    """اکانت رو به گروه هدف اصلی عضو می‌کنه — single-group mode."""
+    g1 = _get_group_id()
+    groups = [g1] if g1 else []
+
+    for group_id in groups:
+        try:
+            from core.entity import resolve_group_entity
+            entity = await resolve_group_entity(client, group_id, timeout=15)
+            from telethon.tl.functions.channels import JoinChannelRequest
+            await client(JoinChannelRequest(entity))
+        except Exception as e:
+            err = str(e).lower()
+            if "already" not in err and "participant" not in err:
+                db.debug_log("handlers", "join_group", "WARN",
+                             f"group={group_id} {type(e).__name__}: {str(e)[:100]}")
 
 
 @router.message(F.text.in_({"➕ افزودن اکانت", "➕ افزودن", "➕ افزودن جدید"}))
@@ -3243,7 +3939,7 @@ async def add_code(msg: types.Message, state: FSMContext):
         await _join_group(c)
         await c.disconnect()
         _pending.pop(msg.from_user.id, None)
-        acc_id = db.add_account(phone, ss)
+        acc_id = db.add_account(phone, ss, added_by=msg.from_user.id)
 
         pool_ok = False
         try:
@@ -3341,7 +4037,7 @@ async def add_password(msg: types.Message, state: FSMContext):
         await _join_group(c)
         await c.disconnect()
         _pending.pop(msg.from_user.id, None)
-        acc_id = db.add_account(phone, ss)
+        acc_id = db.add_account(phone, ss, added_by=msg.from_user.id)
 
         pool_ok = False
         try:
@@ -3420,6 +4116,7 @@ class _VGState(StatesGroup):
 # ─────────────────────────────────────────────────────────
 @router.callback_query(F.data == "menu:settings")
 async def cb_back_settings(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     from bot.keyboards import settings_menu
     from core.pool import POOL
     mn = int(db.get_setting("shift_min_sec", Config.SHIFT_MIN_SEC)) // 60
@@ -3935,6 +4632,23 @@ _fwd_stats: dict = {
     "round":     0,       # شماره دور فعلی
 }
 
+_FWD_LAST_ID_SETTING = "fwd_last_forwarded_msg_id"
+
+
+def _fwd_load_last_id() -> int:
+    """آخرین آیدی پیام فورواردشده رو از دیتابیس می‌خونه (برای حفظ وضعیت بعد از ریستارت)."""
+    try:
+        return int(db.get_setting(_FWD_LAST_ID_SETTING, "0") or "0")
+    except Exception:
+        return 0
+
+
+def _fwd_save_last_id(msg_id: int):
+    try:
+        db.set_setting(_FWD_LAST_ID_SETTING, str(msg_id))
+    except Exception:
+        pass
+
 
 def _fwd_running() -> bool:
     return _fwd_task is not None and not _fwd_task.done()
@@ -3951,7 +4665,7 @@ class _FwdState(_SG2):
 
 @router.callback_query(F.data == "mem:forward_relay")
 async def cb_fwd_menu(cb: types.CallbackQuery):
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     g1 = _get_group_id()
     g2 = _get_group2()
     await cb.message.edit_text(
@@ -3964,6 +4678,7 @@ async def cb_fwd_menu(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fwd:menu")
 async def cb_fwd_back_menu(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     g1 = _get_group_id()
     g2 = _get_group2()
     try:
@@ -3978,7 +4693,7 @@ async def cb_fwd_back_menu(cb: types.CallbackQuery):
 
 
 def _fwd_status_text(g1, g2) -> str:
-    delay = int(db.get_setting("fwd_delay_sec", "5"))
+    delay = int(db.get_setting("fwd_delay_sec", "1"))
     status = "🟢 روشن" if _fwd_running() else "🔴 خاموش"
     g1_txt = str(g1) if g1 else "❌ تنظیم نشده"
     g2_txt = str(g2) if g2 else "❌ تنظیم نشده"
@@ -4000,6 +4715,7 @@ def _fwd_status_text(g1, g2) -> str:
 
 @router.callback_query(F.data == "fwd:stats")
 async def cb_fwd_stats(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     g1 = _get_group_id()
     g2 = _get_group2()
     try:
@@ -4017,16 +4733,25 @@ async def cb_fwd_stats(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fwd:start")
 async def cb_fwd_start(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     global _fwd_task, _fwd_stats
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
 
     g1 = _get_group_id()
     g2 = _get_group2()
 
-    if not g1 or not g2:
+    if not g1:
         await cb.answer(
-            "❌ باید هر دو گروه (گروه ۱ و گروه ۲) تنظیم باشن!\n"
-            "از منوی 🎯 گروه هدف اضافه کن.",
+            "❌ گروه هدف تنظیم نشده!\n"
+            "از منوی 🎯 گروه هدف تنظیم کن.",
+            show_alert=True,
+        )
+        return
+    # single-group mode: forward relay غیرفعاله چون مقصدی برای فوروارد نیست
+    if not g2:
+        await cb.answer(
+            "⚠️ فالیت در single-group mode غیرفعاله.\n"
+            "برای فعال‌سازی یه گروه دوم تنظیم کن.",
             show_alert=True,
         )
         return
@@ -4044,6 +4769,10 @@ async def cb_fwd_start(cb: types.CallbackQuery):
 
     await cb.answer("▶️ فالیت روشن شد!", show_alert=True)
     try:
+        await cb.message.answer("▶️ <b>فالیت شروع شد.</b>", parse_mode="HTML")
+    except Exception:
+        pass
+    try:
         await cb.message.edit_text(
             _fwd_status_text(g1, g2),
             reply_markup=forward_relay_menu(True),
@@ -4055,6 +4784,7 @@ async def cb_fwd_start(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fwd:stop")
 async def cb_fwd_stop(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     global _fwd_task
     if _fwd_task and not _fwd_task.done():
         _fwd_task.cancel()
@@ -4067,6 +4797,10 @@ async def cb_fwd_stop(cb: types.CallbackQuery):
     g1 = _get_group_id()
     g2 = _get_group2()
     await cb.answer("⏹ فالیت خاموش شد.", show_alert=True)
+    try:
+        await cb.message.answer("⏹ <b>فالیت خاموش شد.</b>", parse_mode="HTML")
+    except Exception:
+        pass
     try:
         await cb.message.edit_text(
             _fwd_status_text(g1, g2),
@@ -4081,7 +4815,8 @@ async def cb_fwd_stop(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fwd:settings")
 async def cb_fwd_settings(cb: types.CallbackQuery):
-    delay = int(db.get_setting("fwd_delay_sec", "5"))
+    if not await guard_cb(cb): return
+    delay = int(db.get_setting("fwd_delay_sec", "1"))
     try:
         await cb.message.edit_text(
             "⚙️ <b>تنظیمات فالیت</b>\n"
@@ -4098,7 +4833,8 @@ async def cb_fwd_settings(cb: types.CallbackQuery):
 
 @router.callback_query(F.data == "fwd:set_delay")
 async def cb_fwd_set_delay(cb: types.CallbackQuery, state: FSMContext):
-    cur = int(db.get_setting("fwd_delay_sec", "5"))
+    if not await guard_cb(cb): return
+    cur = int(db.get_setting("fwd_delay_sec", "1"))
     await cb.message.answer(
         f"⏱ <b>تاخیر بین هر فوروارد (ثانیه)</b>\n\n"
         f"مقدار فعلی: <b>{cur} ثانیه</b>\n\n"
@@ -4130,8 +4866,8 @@ async def fwd_receive_delay(msg: types.Message, state: FSMContext):
 async def _fwd_relay_loop(admin_chat_id: int, bot: "Bot", g1, g2):
     """
     حلقه بی‌نهایت:
-    - هر دور همه اکانت‌ها یک بار فوروارد می‌کنن
-    - مبدأ/مقصد در هر دور عوض می‌شه (۱→۲ یا ۲→۱)
+    - همیشه فقط از گپ ۱ به گپ ۲ فوروارد می‌کنه (یک‌طرفه)
+    - هر دور فقط یک اکانت فوروارد می‌کنه (rotation — چرخش بین اکانت‌ها)
     - اگه ربات جوین اجباری پیام بده، اکانت عضو کانال‌ها میشه و retry می‌کنه
     """
     global _fwd_stats
@@ -4140,7 +4876,14 @@ async def _fwd_relay_loop(admin_chat_id: int, bot: "Bot", g1, g2):
     from core.entity import resolve_group_entity
     from telethon.tl.functions.channels import JoinChannelRequest
 
+    # جهت همیشه ثابته: گپ ۱ → گپ ۲
+    src_group = g1
+    dst_group = g2
+    dir_label = "گروه ۱ ➜ گروه ۲"
+
     round_num = 0
+    acc_index = 0  # نشانگر چرخشی روی اکانت‌ها
+    last_msg_id = _fwd_load_last_id()  # از دیتابیس می‌خونیم تا با ریستارت تکراری فوروارد نشه
 
     while True:
         accounts = db.get_all_accounts()
@@ -4151,89 +4894,68 @@ async def _fwd_relay_loop(admin_chat_id: int, bot: "Bot", g1, g2):
         round_num += 1
         _fwd_stats["round"] = round_num
 
-        # در دورهای فرد: ۱→۲ ،  در دورهای زوج: ۲→۱
-        if round_num % 2 == 1:
-            src_group, dst_group = g1, g2
-            dir_label = "گروه ۱ ➜ گروه ۲"
-        else:
-            src_group, dst_group = g2, g1
-            dir_label = "گروه ۲ ➜ گروه ۱"
+        # انتخاب یک اکانت برای این دور (چرخش دوری)
+        acc_index = acc_index % len(accounts)
+        acc = accounts[acc_index]
+        acc_index += 1
 
-        # اطلاع‌رسانی شروع دور
+        delay = int(db.get_setting("fwd_delay_sec", "1"))
+        phone = acc["phone"]
+
+        # چک: آیا task کنسل شده؟
+        await _asyncio.sleep(0)
+
+        client = None
+        result = None
         try:
-            await bot.send_message(
-                admin_chat_id,
-                f"🔄 <b>دور {round_num} شروع شد</b>\n"
-                f"📌 جهت: {dir_label}\n"
-                f"👥 تعداد اکانت: {len(accounts)}",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
+            client = make_client(db.get_session(phone), phone=phone)
+            await _asyncio.wait_for(client.connect(), timeout=20)
 
-        for acc in accounts:
-            # چک: آیا task کنسل شده؟
-            await _asyncio.sleep(0)
-
-            delay = int(db.get_setting("fwd_delay_sec", "5"))
-            phone = acc["phone"]
-            client = None
-
-            try:
-                client = make_client(db.get_session(phone), phone=phone)
-                await _asyncio.wait_for(client.connect(), timeout=20)
-
-                if not await client.is_user_authorized():
-                    _fwd_stats["errors"] += 1
-                    continue
-
-                # ───── مرحله ۱: فوروارد از مبدأ به مقصد ─────
-                success = await _fwd_one_account(
-                    client, acc, src_group, dst_group, bot, admin_chat_id
+            if not await client.is_user_authorized():
+                _fwd_stats["errors"] += 1
+                result = "ERR"
+                log.warning(f"[fwd] {phone}: unauthorized, skipping")
+            else:
+                result, new_msg_id = await _fwd_one_account(
+                    client, acc, src_group, dst_group, bot, admin_chat_id, last_msg_id
                 )
-
-                if success:
+                if result == "NO_NEW":
+                    # پیام جدیدی نیومده — هیچی فوروارد نشد، این دور صرفاً چک بود
+                    pass
+                elif result == "OK":
                     _fwd_stats["forwarded"] += 1
+                    if new_msg_id:
+                        last_msg_id = new_msg_id
+                        _fwd_save_last_id(last_msg_id)
                 else:
                     _fwd_stats["errors"] += 1
 
-            except _asyncio.CancelledError:
-                raise
-            except Exception as e:
-                _fwd_stats["errors"] += 1
-                log.warning(f"[fwd] {phone}: {e}")
-            finally:
-                if client:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
+        except _asyncio.CancelledError:
+            raise
+        except Exception as e:
+            _fwd_stats["errors"] += 1
+            log.warning(f"[fwd] {phone}: {e}")
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
 
-            # تاخیر بین هر اکانت
-            await _asyncio.sleep(delay)
-
-        # پایان دور
-        try:
-            await bot.send_message(
-                admin_chat_id,
-                f"✅ <b>دور {round_num} تموم شد</b>\n"
-                f"✅ فوروارد موفق این دور: دیده می‌شه در آمار\n"
-                f"📊 کل موفق: {_fwd_stats['forwarded']} | خطا: {_fwd_stats['errors']}",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-
-        # کمی صبر بین دورها
-        await _asyncio.sleep(2)
+        # اگه پیام جدیدی نبود، سریع‌تر چک کن (بدون فشار زیاد به اکانت‌ها)
+        wait = max(1, delay) if result != "NO_NEW" else max(3, delay)
+        await _asyncio.sleep(wait)
 
 
-async def _fwd_one_account(client, acc, src_group, dst_group, bot, admin_chat_id: int) -> bool:
+async def _fwd_one_account(client, acc, src_group, dst_group, bot, admin_chat_id: int,
+                            last_msg_id: int = 0) -> tuple:
     """
     یک اکانت:
-    ۱. آخرین پیام رو از src_group فوروارد می‌کنه به dst_group
-    ۲. اگه ربات جوین اجباری اکانت رو تگ کرد → عضو کانال‌ها میشه → retry
-    برگشت: True اگه موفق
+    ۱. آخرین پیام رو از src_group پیدا می‌کنه — اگه آیدی‌ش از last_msg_id
+       جدیدتر نباشه (یعنی قبلاً فوروارد شده)، هیچ کاری نمی‌کنه.
+    ۲. اگه پیام جدید بود، فوروارد می‌کنه به dst_group.
+    ۳. اگه ربات جوین اجباری اکانت رو تگ کرد → عضو کانال‌ها میشه → retry
+    برگشت: (status, msg_id) که status یکی از "OK" / "NO_NEW" / "ERR" هست.
     """
     from core.entity import resolve_group_entity
     from telethon.tl.functions.channels import JoinChannelRequest
@@ -4247,16 +4969,31 @@ async def _fwd_one_account(client, acc, src_group, dst_group, bot, admin_chat_id
             src_entity = await resolve_group_entity(client, src_group, timeout=15)
             dst_entity = await resolve_group_entity(client, dst_group, timeout=15)
 
-            # آخرین پیام معمولی (نه سیستمی) از مبدأ
+            # آخرین پیام معمولی (نه سیستمی، نه ربات) از مبدأ
             src_msg = None
-            async for m in client.iter_messages(src_entity, limit=20):
-                if m.text or m.media:
-                    src_msg = m
-                    break
+            async for m in client.iter_messages(src_entity, limit=50):
+                if not (m.text or m.media):
+                    continue
+                # پیام‌های ربات رو رد کن
+                sender = getattr(m, "sender", None)
+                if sender is None:
+                    # اگه sender نداشت، از via_bot_id چک کن
+                    if getattr(m, "via_bot_id", None):
+                        continue
+                else:
+                    # اگه فرستنده ربات بود رد کن
+                    if getattr(sender, "bot", False):
+                        continue
+                src_msg = m
+                break
 
             if src_msg is None:
                 log.warning(f"[fwd] {phone}: no message in source group")
-                return False
+                return ("ERR", None)
+
+            # ── جلوگیری از فوروارد تکراری: اگه این پیام قبلاً فوروارد شده، رد کن ──
+            if src_msg.id <= last_msg_id:
+                return ("NO_NEW", None)
 
             # فوروارد
             await client.forward_messages(dst_entity, src_msg)
@@ -4280,19 +5017,19 @@ async def _fwd_one_account(client, acc, src_group, dst_group, bot, admin_chat_id
                     # آخرین تلاش: دوباره فوروارد بزن
                     await _asyncio.sleep(2)
                     await client.forward_messages(dst_entity, src_msg)
-                    return True
+                    return ("OK", src_msg.id)
 
-            return True
+            return ("OK", src_msg.id)
 
         except _asyncio.CancelledError:
             raise
         except Exception as e:
             log.warning(f"[fwd] {phone} attempt {attempt}: {e}")
             if attempt == MAX_RETRY:
-                return False
+                return ("ERR", None)
             await _asyncio.sleep(3)
 
-    return False
+    return ("ERR", None)
 
 
 async def _fwd_detect_forced_join(client, group_entity, phone: str):
@@ -4368,8 +5105,9 @@ async def _fwd_join_channels_from_msg(client, bot_msg) -> list:
 
 @router.callback_query(F.data == "ep:menu")
 async def cb_ep_menu(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
     """نمایش منوی تغییر مشخصات"""
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     await cb.message.edit_text(
         "✏️ <b>تغییر مشخصات اکانت‌ها</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -4382,9 +5120,105 @@ async def cb_ep_menu(cb: types.CallbackQuery):
 
 # ── نام اکانت‌ها ──────────────────────────────────────────────────────────────
 
+async def _edit_profiles_loop(msg: types.Message, accounts: list, items: list,
+                               apply_fn, progress_label: str) -> tuple:
+    """
+    حلقه‌ی مشترک برای تغییر مشخصات (نام/بیو/یوزرنیم) روی همه‌ی اکانت‌ها.
+
+    apply_fn(client, item) -> coroutine که عملیات واقعی رو انجام میده (ممکنه FloodWaitError بده).
+
+    اصلاحات نسبت به نسخه قبل:
+    - timeout روی connect و apply_fn (قبلاً نبود → روی سشن‌های مرده می‌تونست قفل کنه)
+    - چک is_user_authorized قبل از اجرا (قبلاً نبود → خطای گمراه‌کننده می‌داد)
+    - روی FloodWaitError، یک بار صبر می‌کنه و دوباره تلاش می‌کنه (قبلاً فقط fail می‌شد)
+    - سشن‌های مرده (AuthKeyError/SessionRevoked/...) خودکار از دیتابیس پاک میشن (purge_account)
+    """
+    from core.engine import make_client
+    from telethon.errors import (
+        AuthKeyUnregisteredError, AuthKeyDuplicatedError, SessionExpiredError,
+        UserDeactivatedBanError,
+    )
+    import random
+
+    dead_errors = (
+        AuthKeyError, SessionRevokedError, UserDeactivatedBanError,
+        AuthKeyUnregisteredError, AuthKeyDuplicatedError, SessionExpiredError,
+    )
+
+    total_pairs = min(len(accounts), len(items))
+    progress_msg = await msg.answer(
+        f"⏳ {progress_label}...\n0 / {total_pairs} اکانت",
+    )
+
+    ok, fail, purged = 0, 0, 0
+    errors: list[str] = []
+
+    for idx, (acc, item) in enumerate(zip(accounts, items), 1):
+        phone = acc["phone"]
+        c = None
+        try:
+            ss = db.get_session(phone)
+            if not ss:
+                raise RuntimeError("session خالیه")
+
+            c = make_client(ss, phone=phone)
+            await asyncio.wait_for(c.connect(), timeout=20)
+
+            if not await asyncio.wait_for(c.is_user_authorized(), timeout=15):
+                raise AuthKeyUnregisteredError(request=None)
+
+            try:
+                await asyncio.wait_for(apply_fn(c, item), timeout=25)
+            except FloodWaitError as fw:
+                wait_s = min(int(getattr(fw, "seconds", 30)) + 2, 120)
+                db.debug_log("edit_profile", phone, "FLOOD_WAIT", f"{wait_s}s")
+                await asyncio.sleep(wait_s)
+                await asyncio.wait_for(apply_fn(c, item), timeout=25)  # یک بار دیگه تلاش
+
+            ok += 1
+
+        except dead_errors as e:
+            fail += 1
+            purged += 1
+            errors.append(f"📱 {phone}: سشن مرده ({type(e).__name__}) — حذف شد")
+            try:
+                db.purge_account(phone, reason=f"edit_profile dead: {type(e).__name__}")
+            except Exception as _pe:
+                db.debug_log("edit_profile", phone, "PURGE_FAIL", str(_pe)[:80])
+
+        except asyncio.TimeoutError:
+            fail += 1
+            errors.append(f"📱 {phone}: timeout (اتصال یا پاسخ کند)")
+
+        except Exception as e:
+            fail += 1
+            errors.append(f"📱 {phone}: {str(e)[:70]}")
+
+        finally:
+            if c:
+                try:
+                    await c.disconnect()
+                except Exception:
+                    pass
+
+        if idx % 5 == 0 or idx == total_pairs:
+            try:
+                await progress_msg.edit_text(
+                    f"⏳ {progress_label}...\n✅ {ok} موفق | ❌ {fail} خطا | {idx}/{total_pairs}"
+                    + (f" | 🗑 {purged} حذف شد" if purged else ""),
+                )
+            except Exception:
+                pass
+
+        # تاخیر تصادفی بین اکانت‌ها — جلوگیری از FloodWait دسته‌جمعی
+        await asyncio.sleep(random.uniform(2.5, 5.5))
+
+    return ok, fail, purged, errors
+
+
 @router.callback_query(F.data == "ep:names")
 async def cb_ep_names(cb: types.CallbackQuery, state: FSMContext):
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     total = len(db.get_all_accounts())
     await cb.message.edit_text(
         "📝 <b>تغییر نام اکانت‌ها</b>\n"
@@ -4417,51 +5251,27 @@ async def ep_receive_names(msg: types.Message, state: FSMContext):
         await msg.answer("❌ هیچ نامی یافت نشد. دقت کن با _ جدا باشن.")
         return
 
-    progress_msg = await msg.answer(
-        f"⏳ در حال تغییر نام‌ها...\n0 / {min(len(names), total)} اکانت",
-        parse_mode="HTML",
+    from telethon.tl.functions.account import UpdateProfileRequest as EditProfileRequest
+
+    async def _apply_name(c, name):
+        parts = name.split(" ", 1)
+        first = parts[0]
+        last = parts[1] if len(parts) > 1 else ""
+        await c(EditProfileRequest(first_name=first, last_name=last))
+
+    ok, fail, purged, errors = await _edit_profiles_loop(
+        msg, accounts, names, _apply_name, "در حال تغییر نام‌ها",
     )
-
-    import random
-    ok, fail = 0, 0
-    errors = []
-
-    for idx, (acc, name) in enumerate(zip(accounts, names), 1):
-        c = None
-        try:
-            from core.engine import make_client
-            from telethon.tl.functions.account import UpdateProfileRequest as EditProfileRequest
-            c = await make_client(acc)
-            await c.connect()
-            # تقسیم نام به first و last
-            parts = name.split(" ", 1)
-            first = parts[0]
-            last = parts[1] if len(parts) > 1 else ""
-            await c(EditProfileRequest(first_name=first, last_name=last))
-            ok += 1
-        except Exception as e:
-            fail += 1
-            errors.append(f"📱 {acc['phone']}: {str(e)[:60]}")
-        finally:
-            if c:
-                try: await c.disconnect()
-                except: pass
-
-        if idx % 5 == 0 or idx == min(len(names), total):
-            try:
-                await progress_msg.edit_text(
-                    f"⏳ تغییر نام‌ها...\n✅ {ok} موفق | ❌ {fail} خطا | {idx}/{min(len(names), total)}",
-                )
-            except: pass
-        await asyncio.sleep(random.uniform(1.5, 3.5))
 
     result = (
         "✅ <b>تغییر نام‌ها تموم شد</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"✅ موفق: <b>{ok}</b>\n"
         f"❌ خطا: <b>{fail}</b>\n"
-        f"⏭ تعداد نام‌های اضافی (استفاده‌نشده): <b>{max(0, len(names) - total)}</b>"
     )
+    if purged:
+        result += f"🗑 سشن مرده (حذف‌شده از دیتابیس): <b>{purged}</b>\n"
+    result += f"⏭ تعداد نام‌های اضافی (استفاده‌نشده): <b>{max(0, len(names) - total)}</b>"
     for e in errors[:5]:
         result += f"\n🔴 <code>{e}</code>"
     if len(errors) > 5:
@@ -4475,7 +5285,7 @@ async def ep_receive_names(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "ep:bios")
 async def cb_ep_bios(cb: types.CallbackQuery, state: FSMContext):
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     total = len(db.get_all_accounts())
     await cb.message.edit_text(
         "📄 <b>تغییر بیو اکانت‌ها</b>\n"
@@ -4508,38 +5318,14 @@ async def ep_receive_bios(msg: types.Message, state: FSMContext):
         await msg.answer("❌ هیچ بیویی یافت نشد. دقت کن با _ جدا باشن.")
         return
 
-    progress_msg = await msg.answer(
-        f"⏳ در حال تغییر بیوها...\n0 / {min(len(bios), total)} اکانت",
+    from telethon.tl.functions.account import UpdateProfileRequest as EditProfileRequest
+
+    async def _apply_bio(c, bio):
+        await c(EditProfileRequest(about=bio))
+
+    ok, fail, purged, errors = await _edit_profiles_loop(
+        msg, accounts, bios, _apply_bio, "در حال تغییر بیوها",
     )
-
-    import random
-    ok, fail = 0, 0
-    errors = []
-
-    for idx, (acc, bio) in enumerate(zip(accounts, bios), 1):
-        c = None
-        try:
-            from core.engine import make_client
-            from telethon.tl.functions.account import UpdateProfileRequest as EditProfileRequest
-            c = await make_client(acc)
-            await c.connect()
-            await c(EditProfileRequest(about=bio))
-            ok += 1
-        except Exception as e:
-            fail += 1
-            errors.append(f"📱 {acc['phone']}: {str(e)[:60]}")
-        finally:
-            if c:
-                try: await c.disconnect()
-                except: pass
-
-        if idx % 5 == 0 or idx == min(len(bios), total):
-            try:
-                await progress_msg.edit_text(
-                    f"⏳ تغییر بیوها...\n✅ {ok} موفق | ❌ {fail} خطا | {idx}/{min(len(bios), total)}",
-                )
-            except: pass
-        await asyncio.sleep(random.uniform(1.5, 3.5))
 
     result = (
         "✅ <b>تغییر بیوها تموم شد</b>\n"
@@ -4547,6 +5333,8 @@ async def ep_receive_bios(msg: types.Message, state: FSMContext):
         f"✅ موفق: <b>{ok}</b>\n"
         f"❌ خطا: <b>{fail}</b>"
     )
+    if purged:
+        result += f"\n🗑 سشن مرده (حذف‌شده از دیتابیس): <b>{purged}</b>"
     for e in errors[:5]:
         result += f"\n🔴 <code>{e}</code>"
     if len(errors) > 5:
@@ -4560,7 +5348,7 @@ async def ep_receive_bios(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "ep:usernames")
 async def cb_ep_usernames(cb: types.CallbackQuery, state: FSMContext):
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     total = len(db.get_all_accounts())
     await cb.message.edit_text(
         "🔑 <b>تغییر یوزرنیم اکانت‌ها</b>\n"
@@ -4594,38 +5382,14 @@ async def ep_receive_usernames(msg: types.Message, state: FSMContext):
         await msg.answer("❌ هیچ یوزرنیمی یافت نشد. دقت کن با _ جدا باشن.")
         return
 
-    progress_msg = await msg.answer(
-        f"⏳ در حال تغییر یوزرنیم‌ها...\n0 / {min(len(parts), total)} اکانت",
+    from telethon.tl.functions.account import UpdateUsernameRequest
+
+    async def _apply_username(c, username):
+        await c(UpdateUsernameRequest(username=username))
+
+    ok, fail, purged, errors = await _edit_profiles_loop(
+        msg, accounts, parts, _apply_username, "در حال تغییر یوزرنیم‌ها",
     )
-
-    import random
-    ok, fail = 0, 0
-    errors = []
-
-    for idx, (acc, username) in enumerate(zip(accounts, parts), 1):
-        c = None
-        try:
-            from core.engine import make_client
-            from telethon.tl.functions.account import UpdateUsernameRequest
-            c = await make_client(acc)
-            await c.connect()
-            await c(UpdateUsernameRequest(username=username))
-            ok += 1
-        except Exception as e:
-            fail += 1
-            errors.append(f"📱 {acc['phone']} → @{username}: {str(e)[:60]}")
-        finally:
-            if c:
-                try: await c.disconnect()
-                except: pass
-
-        if idx % 5 == 0 or idx == min(len(parts), total):
-            try:
-                await progress_msg.edit_text(
-                    f"⏳ تغییر یوزرنیم‌ها...\n✅ {ok} موفق | ❌ {fail} خطا | {idx}/{min(len(parts), total)}",
-                )
-            except: pass
-        await asyncio.sleep(random.uniform(2, 5))  # برای جلوگیری از flood
 
     result = (
         "✅ <b>تغییر یوزرنیم‌ها تموم شد</b>\n"
@@ -4633,6 +5397,8 @@ async def ep_receive_usernames(msg: types.Message, state: FSMContext):
         f"✅ موفق: <b>{ok}</b>\n"
         f"❌ خطا: <b>{fail}</b>"
     )
+    if purged:
+        result += f"\n🗑 سشن مرده (حذف‌شده از دیتابیس): <b>{purged}</b>"
     for e in errors[:5]:
         result += f"\n🔴 <code>{e}</code>"
     if len(errors) > 5:
@@ -4646,7 +5412,7 @@ async def ep_receive_usernames(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "ep:photos")
 async def cb_ep_photos(cb: types.CallbackQuery, state: FSMContext):
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     total = len(db.get_all_accounts())
     await cb.message.edit_text(
         "🖼 <b>تغییر عکس پروفایل اکانت‌ها</b>\n"
@@ -4724,35 +5490,15 @@ async def ep_receive_photos_zip(msg: types.Message, state: FSMContext):
             f"✅ {len(photos)} عکس پیدا شد.\n⏳ شروع آپلود پروفایل‌ها..."
         )
 
-        import random
-        ok, fail = 0, 0
-        errors = []
+        from telethon.tl.functions.photos import UploadProfilePhotoRequest
 
-        for idx, (acc, photo_path) in enumerate(zip(accounts, photos), 1):
-            c = None
-            try:
-                from core.engine import make_client
-                from telethon.tl.functions.photos import UploadProfilePhotoRequest
-                c = await make_client(acc)
-                await c.connect()
-                uploaded = await c.upload_file(photo_path)
-                await c(UploadProfilePhotoRequest(file=uploaded))
-                ok += 1
-            except Exception as e:
-                fail += 1
-                errors.append(f"📱 {acc['phone']}: {str(e)[:60]}")
-            finally:
-                if c:
-                    try: await c.disconnect()
-                    except: pass
+        async def _apply_photo(c, photo_path):
+            uploaded = await c.upload_file(photo_path)
+            await c(UploadProfilePhotoRequest(file=uploaded))
 
-            if idx % 5 == 0 or idx == min(len(photos), total):
-                try:
-                    await progress_msg.edit_text(
-                        f"⏳ آپلود پروفایل‌ها...\n✅ {ok} موفق | ❌ {fail} خطا | {idx}/{min(len(photos), total)}",
-                    )
-                except: pass
-            await asyncio.sleep(random.uniform(2, 5))
+        ok, fail, purged, errors = await _edit_profiles_loop(
+            msg, accounts, photos, _apply_photo, "آپلود پروفایل‌ها",
+        )
 
     result = (
         "✅ <b>تغییر عکس پروفایل‌ها تموم شد</b>\n"
@@ -4761,6 +5507,8 @@ async def ep_receive_photos_zip(msg: types.Message, state: FSMContext):
         f"❌ خطا: <b>{fail}</b>\n"
         f"📷 عکس‌های استفاده‌شده: <b>{min(len(photos), total)}</b>"
     )
+    if purged:
+        result += f"\n🗑 سشن مرده (حذف‌شده از دیتابیس): <b>{purged}</b>"
     for e in errors[:5]:
         result += f"\n🔴 <code>{e}</code>"
     if len(errors) > 5:
@@ -4774,7 +5522,7 @@ async def ep_receive_photos_zip(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "ep:group_photos")
 async def cb_ep_group_photos(cb: types.CallbackQuery, state: FSMContext):
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     # خواندن گروه‌های فعال
     g1 = db.get_setting("group_id")
     g2 = db.get_setting("group_id2")
@@ -4879,7 +5627,10 @@ async def ep_receive_group_photos_zip(msg: types.Message, state: FSMContext):
 
         c = None
         try:
-            c = await make_client(online_acc)
+            _ss = db.get_session(online_acc["phone"])
+            if not _ss:
+                raise RuntimeError("session اکانت انتخابی خالیه")
+            c = make_client(_ss, phone=online_acc["phone"])
             await c.connect()
 
             for idx, (group_ref, photo_path) in enumerate(zip(groups, photos), 1):
@@ -4922,6 +5673,167 @@ async def ep_receive_group_photos_zip(msg: types.Message, state: FSMContext):
     await msg.answer(result, reply_markup=accounts_menu(), parse_mode="HTML")
 
 
+# ── حذف پروفایل (عکس) همه اکانت‌ها ─────────────────────────────────────────
+
+@router.callback_query(F.data == "ep:clear_photos")
+async def cb_ep_clear_photos(cb: types.CallbackQuery):
+    if not await guard_cb(cb): return
+    accounts = db.get_all_accounts()
+    total = len(accounts)
+    if total == 0:
+        await cb.answer("❌ هیچ اکانتی وجود نداره", show_alert=True)
+        return
+    await cb.answer()
+    await cb.message.edit_text(
+        f"🗑 <b>حذف پروفایل اکانت‌ها</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"⏳ در حال پاک کردن پروفایل <b>{total}</b> اکانت...",
+        parse_mode="HTML",
+    )
+    asyncio.create_task(_clear_all_profile_photos(cb.message, accounts))
+
+
+async def _clear_all_profile_photos(msg: types.Message, accounts: list):
+    """
+    برای هر اکانت:
+      1. GetUserPhotosRequest → لیست همه عکس‌های پروفایل
+      2. DeletePhotosRequest  → حذف همه‌شون یک‌جا
+    سشن مرده → purge_account.
+    Flood → صبر می‌کنه و ادامه میده.
+    """
+    from core.engine import make_client
+    from telethon.tl.functions.photos import (
+        GetUserPhotosRequest,
+        DeletePhotosRequest,
+    )
+    from telethon.tl.types import InputPhoto
+    from telethon.errors import (
+        AuthKeyError, SessionRevokedError,
+        UserDeactivatedBanError, AuthKeyUnregisteredError,
+        AuthKeyDuplicatedError, FloodWaitError,
+    )
+    import asyncio as _aio
+
+    DEAD_ERRORS = (
+        AuthKeyError, SessionRevokedError,
+        UserDeactivatedBanError, AuthKeyUnregisteredError,
+        AuthKeyDuplicatedError,
+    )
+
+    total   = len(accounts)
+    ok      = 0      # اکانت‌هایی که پروفایلشون پاک شد (یا اصلاً عکس نداشتن)
+    fail    = 0
+    purged  = 0
+    UPDATE_EVERY = 5
+
+    for idx, acc in enumerate(accounts, 1):
+        phone = acc["phone"]
+        session_str = db.get_session(phone)
+        if not session_str:
+            fail += 1
+            continue
+
+        c = None
+        try:
+            c = make_client(session_str, phone=phone, shared=False)
+            await _aio.wait_for(c.connect(), timeout=15)
+
+            if not await _aio.wait_for(c.is_user_authorized(), timeout=10):
+                # session مرده
+                db.purge_account(phone, reason="clear_photos: unauthorized")
+                purged += 1
+                continue
+
+            # ── دریافت همه عکس‌های پروفایل ──
+            offset = 0
+            limit  = 100
+            all_photos = []
+            while True:
+                result = await _aio.wait_for(
+                    c(GetUserPhotosRequest(user_id="me", offset=offset, max_id=0, limit=limit)),
+                    timeout=20,
+                )
+                batch = result.photos
+                if not batch:
+                    break
+                all_photos.extend(batch)
+                if len(batch) < limit:
+                    break
+                offset += len(batch)
+
+            if all_photos:
+                input_photos = [
+                    InputPhoto(
+                        id=p.id,
+                        access_hash=p.access_hash,
+                        file_reference=p.file_reference,
+                    )
+                    for p in all_photos
+                ]
+                await _aio.wait_for(
+                    c(DeletePhotosRequest(id=input_photos)),
+                    timeout=30,
+                )
+
+            ok += 1
+            db.debug_log("clear_photos", phone, "OK",
+                         f"{len(all_photos)} عکس حذف شد")
+
+        except FloodWaitError as e:
+            wait = min(e.seconds, 60)
+            db.debug_log("clear_photos", phone, "FLOOD", f"wait {wait}s")
+            await _aio.sleep(wait)
+            fail += 1
+
+        except DEAD_ERRORS as e:
+            db.purge_account(phone, reason=f"clear_photos dead: {type(e).__name__}")
+            purged += 1
+
+        except Exception as e:
+            fail += 1
+            db.debug_log("clear_photos", phone, "ERR", str(e)[:120])
+
+        finally:
+            if c:
+                try:
+                    await _aio.wait_for(c.disconnect(), timeout=5)
+                except Exception:
+                    pass
+
+        if idx % UPDATE_EVERY == 0 or idx == total:
+            try:
+                await msg.edit_text(
+                    f"🗑 <b>حذف پروفایل اکانت‌ها</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                    f"📊 پیشرفت: <b>{idx}/{total}</b>\n"
+                    f"✅ پاک شد: <b>{ok}</b>\n"
+                    f"❌ خطا: <b>{fail}</b>\n"
+                    f"🗑 اکانت حذف‌شده: <b>{purged}</b>\n\n"
+                    + ("⏳ در حال ادامه..." if idx < total else ""),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+    # ── گزارش نهایی ──
+    from aiogram.utils.keyboard import InlineKeyboardBuilder as _IKB
+    b = _IKB()
+    b.button(text="🔙 برگشت به مشخصات", callback_data="ep:menu")
+
+    try:
+        await msg.edit_text(
+            f"✅ <b>حذف پروفایل‌ها تموم شد</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"✅ پاک شد: <b>{ok}</b>\n"
+            f"❌ خطا: <b>{fail}</b>\n"
+            f"🗑 اکانت مرده حذف شد: <b>{purged}</b>",
+            reply_markup=b.as_markup(),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
 # ── /cancel برای خروج از هر state ────────────────────────────────────────────
 
 @router.message(Command("cancel"), StateFilter(EditProfiles))
@@ -4934,7 +5846,7 @@ async def ep_cancel(msg: types.Message, state: FSMContext):
 
 @router.callback_query(F.data == "menu:accounts")
 async def cb_menu_accounts(cb: types.CallbackQuery):
-    if not await guard(cb.message): return
+    if not await guard_cb(cb): return
     total  = len(db.get_all_accounts())
     online = db.count_by_status().get("online", 0)
     await cb.message.edit_text(

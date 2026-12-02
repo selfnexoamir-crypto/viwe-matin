@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from config import Config
 from models import database as db
+from models.database import purge_account, is_fatal_session_error
 from core.engine import make_client
 
 
@@ -164,6 +165,30 @@ class ClientPool:
             reason = f"{type(e).__name__}: {str(e)[:120]}"
             if type(e).__name__ == "InvalidToken":
                 reason = "InvalidToken: ENCRYPTION_KEY با کلید زمان ذخیره‌ی session فرق داره"
+
+            # ── خطای مرگبار: session مرده — اکانت رو کلاً پاک کن ──
+            if is_fatal_session_error(e):
+                db.debug_log("pool", "connect", "FATAL", f"{phone}: {reason} → purging")
+                # pool structures رو همین‌جا sync پاک کن (event loop داره)
+                self.blacklist.add(phone)
+                self.errors.pop(phone, None)
+                self._retry_after.pop(phone, None)
+                if phone in self.all_phones:
+                    self.all_phones.remove(phone)
+                for v in self.shifts.values():
+                    if phone in v:
+                        v.remove(phone)
+                # DB delete — بدون pool drop (خودمون بالا انجام دادیم)
+                try:
+                    db.delete_account(phone)
+                    db.debug_log("pool", "purge", "PURGED",
+                                 f"{phone} حذف شد — {reason[:120]}")
+                except Exception as _de:
+                    db.debug_log("pool", "purge", "ERROR",
+                                 f"{phone} DB delete fail: {_de}")
+                return None
+
+            # ── خطای موقت: retry بعد از ۹۰ ثانیه ──
             self.errors[phone] = reason
             self._retry_after[phone] = now + 90
             db.debug_log("pool", "connect", "ERROR", f"{phone}: {reason}")

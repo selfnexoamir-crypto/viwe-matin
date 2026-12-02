@@ -16,6 +16,26 @@ from config import Config
 from models import database as db
 
 
+def fix_session_padding(raw: str) -> str:
+    """رفع padding ناقص در String Session.
+
+    خیلی از ابزارها (و کاربرها موقع کپی/پیست) کاراکترهای '=' انتهای
+    base64 رو حذف می‌کنن که باعث خطای ``Incorrect padding`` در
+    ``StringSession.decode`` می‌شه. این تابع رشته رو اصلاح می‌کنه:
+    نسخه (کاراکتر اول) دست‌نخورده می‌مونه، فاصله/نیوخط اضافه حذف
+    می‌شه و '=' کم‌شده به انتهای بخش base64 اضافه می‌شه.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return raw
+    import re as _re
+    version, body = raw[0], _re.sub(r"\s+", "", raw[1:])
+    missing = (-len(body)) % 4
+    if missing:
+        body += "=" * missing
+    return version + body
+
+
 class _BorrowedClient:
     """پروکسی روی کلاینت زنده‌ی pool.
 
@@ -69,7 +89,7 @@ def make_client(session_string, proxy=None, phone=None, shared=True):
         if live is not None:
             return _BorrowedClient(live)
     client = TelegramClient(
-        StringSession(session_string),
+        StringSession(fix_session_padding(session_string)),
         Config.API_ID,
         Config.API_HASH,
         connection_retries=3,
